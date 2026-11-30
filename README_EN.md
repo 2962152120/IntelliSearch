@@ -569,7 +569,7 @@ python -m pytest tests/ -q --run-integration        # add real-network / real-re
 
 | Run | Result |
 |---|---|
-| `pytest tests/` (offline, local) | **352 passed / 29 skipped**, ~60s |
+| `pytest tests/` (offline, local) | **353 passed / 29 skipped**, ~76s |
 | `pytest tests/test_renderer.py tests/test_render.py -q --run-integration` (render subset, real kernel) | **70 passed**, ~86s |
 | `pytest tests/ --run-integration` (GitHub Actions: real network + bundled Chromium) | 0 failed; upstream-availability probes show xfail/xpass depending on network |
 

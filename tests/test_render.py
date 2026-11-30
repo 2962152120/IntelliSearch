@@ -48,37 +48,66 @@ def test_pool_available_returns_bool():
 
 
 # ---------------------------------------------------------------- 生命周期: B5/B6
-def test_pool_is_closed_forever_after_close():
-    """close 是终止状态 —— 不再允许复用该池。
+def test_pool_close_releases_and_lazy_rebuilds():
+    """close 释放资源; 下次渲染懒重建全新 renderer(不是终止状态)。
 
-    回归(B5): 旧实现 close 只把 _renderer 置 None, available() 在 _init_error
-    为空时会调 _ensure_renderer() **重建渲染器** —— 等于 close 后可复活。
-    渲染器内部是"单工作线程独占 Playwright", 复活必踩跨线程反模式。
+    回归(2026-11-28~30 CI): pool 经 get_pool 是进程级单例, SmartFetcher.close()
+    等高频路径都会触发 pool.close()。曾把 pool 也做成"终止不可复用", 导致
+    一次 close 让整个进程的渲染能力永久消失(夜间集成连挂 3 天)。
+    正确语义: renderer 实例 close 后终止不可复用; pool 丢弃旧实例、懒重建
+    全新的(新线程+新 Playwright, 与旧实例零共享, 跨线程安全)。
     """
     pool = BrowserPool(Config(), max_pages=1)
+    r1 = pool._ensure_renderer()
     pool.close(timeout=2)
-    assert pool.available() is False
-    with pytest.raises(RenderError):
-        pool.render_sync(RenderRequest(url="https://example.com"))
-    with pytest.raises(RenderError):
-        pool.render(RenderRequest(url="https://example.com"))
+    # 资源已释放: 旧 renderer 被丢弃, 探测状态重置
+    assert pool._renderer is None
+    assert pool._init_error == ""
+    # available() 的契约是探测并触发懒重建, 此时应恢复 True
+    assert pool.available() is True
+    # 懒重建: 得到的是全新实例
+    r2 = pool._ensure_renderer()
+    assert r2 is not r1
+    assert r2._closed is False
+    pool.close(timeout=2)
 
 
 def test_pool_close_is_idempotent():
-    """重复 close 不报错且不改变终止状态。"""
+    """重复 close 不报错, 资源释放幂等; available 仍能懒重建恢复能力。"""
     pool = BrowserPool(Config(), max_pages=1)
     pool.close(timeout=2)
     pool.close(timeout=2)
-    assert pool.available() is False
+    assert pool._renderer is None
+    assert pool.available() is True        # 懒重建契约不受影响
 
 
 def test_renderer_close_marks_terminated():
-    """renderer 层 close 后也拒绝再渲染(termination 状态)。"""
+    """renderer 实例 close 后终止不可复用(跨线程安全的核心保证)。"""
     from intellisearch.http.renderer import BrowserRenderer, RendererUnavailable
     r = BrowserRenderer(headless=True)
     r.close(timeout=2)
     with pytest.raises(RendererUnavailable):
         r._ensure_worker()
+
+
+def test_singleton_pool_survives_fetcher_close():
+    """回归(2026-11-28~30 CI): SmartFetcher.close() 不得杀死进程级单例池。
+
+    旧 _closed 终止语义下, 任一 fetcher close 后, 后续所有 fetcher 的渲染
+    全部 render:unavailable(夜间集成 test_forced_render_mode 等三条连挂)。
+    """
+    from intellisearch.http.browser import get_pool
+    cfg = Config(cache_enabled=False, rate_limit_enabled=False, audit_log=False)
+    from intellisearch.http.fetcher import SmartFetcher
+    f1 = SmartFetcher(cfg)
+    p = f1.pool
+    f1.close()                              # 高频路径: 释放资源
+    assert p._renderer is None              # renderer 已丢弃
+    # 同一个单例池, 下一个 fetcher 应能懒重建并正常渲染
+    f2 = SmartFetcher(cfg)
+    assert f2.pool is p                     # get_pool 单例仍是同一实例
+    assert f2.render_available() is True    # 懒重建成功
+    f2.close()
 
 
 def test_outer_timeout_exceeds_acquire_budget():

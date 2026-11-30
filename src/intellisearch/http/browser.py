@@ -482,11 +482,13 @@ class BrowserPool:
         self._sem = threading.Semaphore(self.max_pages)
         self._engine_name = ""
         self._init_error = ""
-        # 关闭 = 终止状态。close 只把 _renderer 置 None, 而 available() 在
-        # _init_error 为空时会再调 _ensure_renderer() **重建渲染器** —— 等于
-        # close 后可复活。渲染器内部是"单工作线程独占 Playwright", 关闭后复用
-        # 必踩跨线程/共享浏览器实例的反模式, 所以关闭一律不可逆。
-        self._closed = False
+        # 注意: pool 的 close() 是"释放资源", **不是**终止状态 —— close 后
+        # 下次渲染会丢弃旧 renderer、懒重建一个全新的(新线程 + 新 Playwright,
+        # 与旧实例零共享, 完全安全)。"终止不可复用"的语义在 renderer 实例级:
+        # 被 close 过的 BrowserRenderer 一律拒绝复用(避免跨线程反模式), 由 pool
+        # 丢弃整个实例。这里曾错误地把 pool 也做成终止态 —— 而 pool 经 get_pool
+        # 是进程级单例, SmartFetcher.close() 等高频路径都会触发, 单例永久死亡
+        # 会让整个进程的渲染能力消失(CI 夜间回归 3 天, 2026-11-28~30)。
         self.stats = {"rendered": 0, "failed": 0, "timeouts": 0,
                       "blocked_requests": 0, "total_ms": 0}
 
@@ -519,9 +521,11 @@ class BrowserPool:
             return r
 
     def available(self) -> bool:
-        """是否具备渲染能力(不真正启动浏览器, 成本极低)。"""
-        if self._closed:
-            return False
+        """是否具备渲染能力(不真正启动浏览器, 成本极低)。
+
+        close() 之后返回 False 是诚实的: 资源已释放, 尚未重建。下次 render
+        会懒重建全新的渲染器, 之后又恢复 True。
+        """
         if self._renderer is not None:
             return True
         if self._init_error:
@@ -580,8 +584,6 @@ class BrowserPool:
         """
         if not req.url or not req.url.startswith(("http://", "https://")):
             raise RenderError(f"URL 非法: {req.url!r}")
-        if self._closed:
-            raise RenderError("渲染池已关闭(终止状态)", source="browser_pool")
 
         if _in_event_loop():
             return self._render_in_worker(req)
@@ -618,8 +620,6 @@ class BrowserPool:
         """执行渲染。失败抛 RenderError(可降级)。"""
         if not req.url or not req.url.startswith(("http://", "https://")):
             raise RenderError(f"URL 非法: {req.url!r}")
-        if self._closed:
-            raise RenderError("渲染池已关闭(终止状态)", source="browser_pool")
         renderer = self._ensure_renderer()
 
         # 必须带超时: 若某个渲染任务卡死(页面阻塞/JS 死循环)且一直没有
@@ -678,14 +678,22 @@ class BrowserPool:
         )
 
     def close(self, timeout: float = 15.0) -> None:
+        """释放当前渲染资源(不是终止状态)。
+
+        renderer 实例被关闭后不可复用(renderer 内部 _closed 终止), 这里直接
+        丢弃它; 下次 render/available 时 _ensure_renderer 会新建一个干净的
+        (全新工作线程 + 全新 Playwright, 与旧实例零共享)。_init_error 也要
+        重置 —— 否则 once 设置过的探测失败(如临时缺内核)会让 available()
+        在重建前永远 False。
+        """
         with self._renderer_lock:
-            self._closed = True      # 终止状态, 先于关 renderer, 阻断并发 render
             if self._renderer is not None:
                 r, self._renderer = self._renderer, None
                 try:
                     r.close(timeout=timeout)
                 except Exception:                       # noqa: BLE001
                     pass
+            self._init_error = ""
 
     def info(self) -> Dict[str, Any]:
         return {

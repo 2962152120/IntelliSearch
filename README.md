@@ -621,7 +621,7 @@ python -m pytest tests/ -q --run-integration        # 追加真实网络/真实�
 
 | 运行方式 | 结果 |
 |---|---|
-| `pytest tests/`（离线，本机） | **352 passed / 29 skipped**，约 60s |
+| `pytest tests/`（离线，本机） | **353 passed / 29 skipped**，约 76s |
 | `pytest tests/test_renderer.py tests/test_render.py -q --run-integration`（渲染子集，真实内核） | **70 passed**，约 86s |
 | `pytest tests/ --run-integration`（GitHub Actions：真实网络 + **包内 Chromium**） | 0 failed；上游可用性探针按网络状况显示 xfail/xpass |
 

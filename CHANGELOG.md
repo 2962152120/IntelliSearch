@@ -23,20 +23,21 @@
 
 ### 修复（渲染器生命周期）
 
-- **渲染池/渲染器 close 后不再可复活**：`BrowserPool.close()` 曾只把 `_renderer` 置空，
-  `available()` 又会重建渲染器 —— 在事件循环内嵌调用时，一个被"关闭"的渲染池可能
-  再被拉起，导致跨线程误关浏览器、共享 `_all` 互相误杀。现 `close` 是终止状态：
-  池与渲染器都设置 `_closed`，close 后所有入口（`available`/`render`/`render_sync`/
-  `_ensure_worker`）一律拒绝，需即建即丢。
+- **渲染池 close 语义修正（回归修复）**：`BrowserPool` 经 `get_pool` 是**进程级单例**，
+  而 `SmartFetcher.close()` 等高频路径都会触发 `pool.close()`。上一版把 close 做成
+  "终止状态"后，单例被任一次 close 就永久死亡——整个进程的渲染能力消失，表现为
+  `render:unavailable`（CI 夜间集成 2026-11-28~30 连挂 3 天，3 个渲染用例失败）。
+  现语义分层：**renderer 实例**的 close 仍是终止（拒绝复用，跨线程安全）；**pool**
+  的 close 是"释放资源"——丢弃旧 renderer、重置探测状态，下次渲染懒重建一个全新的
+  （新线程 + 新 Playwright，与旧实例零共享，跨线程安全），单例池可长期存活。
 - **页签超时不再泄漏线程与页签槽**：事件循环内嵌下外层 `_render_in_worker` 的 join
-  超时与 `render_sync` 的页签 `acquire` 超时是两个独立预算，旧公式外层（timeout×3+15）
-  与 acquire（req.timeout×3+15 但根本没喂 req）倒挂时，外层已抛错，遥拉起的线程却
-  仍挂在 acquire 上并最终拿到许可真渲染 —— 每超时一次泄漏一个无法 kill 的 daemon
-  线程和一个页签槽（`max_pages=4` 时 4 次后渲染器永久排队）。现两处用同一公式且让
-  acquire 更先超时，线程在外层抛错后自行返回；外层 join 只兜"acquire 拿到但渲染卡死"。
-- **渲染器 close 超时不再跨线程清理**：worker 卡住 join 超时后，旧实现把 `_initialized`
-  置 False 并允许 `_ensure_worker` 拉起第二个线程共享 `_all` （跨线程 close）；
-  现标记 `_closed` 后不再复用，避免跨线程反模式与互相误杀。
+  超时与 `render_sync` 的页签 `acquire` 超时是两个独立预算，公式不同源时可能倒挂，
+  外层已抛错、线程却仍挂在 acquire 上并最终拿到许可真渲染 —— 每超时一次泄漏一个
+  无法 kill 的 daemon 线程和一个页签槽。现两处用同一公式且让 acquire 更先超时，
+  线程在外层抛错后自行返回；外层 join 只兜"acquire 拿到但渲染卡死"。
+- **渲染器 close 卡住不再跨线程清理**：worker 卡住 join 超时后，旧实现置
+  `_initialized=False` 并允许拉起第二个线程共享 `_all`（跨线程 close 互相误杀）；
+  现标记 renderer `_closed` 后由 pool 丢弃整个实例，不再复用。
 
 ### 修复
 
